@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use pillar_core::{
     ast::{
         AggregateFn, AggregateFunction, AlterTableStatement, BinaryOperator, ColumnDefinition,
@@ -5,8 +7,8 @@ use pillar_core::{
         CreateTableStatement, CreateViewStatement, Cte, DeleteStatement, DropTableStatement,
         DropViewStatement, Expression, FrameBound, FrameUnit, FromSource, InsertBody,
         InsertStatement, IntervalUnit, JoinType, NullsOrder, OrderDirection, Projection,
-        SelectStatement, SetOperator, Statement, UpdateStatement, WindowFunc, WindowFunction,
-        WindowSpec,
+        SelectStatement, SetOperator, Statement, TtlClause, UpdateStatement, WindowFunc,
+        WindowFunction, WindowSpec,
     },
     condition::{ComparisonOp, ConditionExpression},
     dialect::PreparedStatement,
@@ -280,9 +282,40 @@ impl Transpiler {
         Ok(format!("({left}) {op} ({right})"))
     }
 
+    fn storage_definition(
+        &self,
+        options: &HashMap<String, String>,
+        ttl: Option<&TtlClause>,
+    ) -> String {
+        let clause = |keyword: &str, key: &str| {
+            options
+                .get(key)
+                .map(|value| format!(" {keyword} {value}"))
+        };
+
+        [
+            clause("ENGINE =", "engine"),
+            clause("ORDER BY", "order_by"),
+            clause("PARTITION BY", "partition_by"),
+            clause("PRIMARY KEY", "primary_key"),
+            ttl.map(|ttl| {
+                format!(
+                    " TTL {} + INTERVAL {} {}",
+                    ttl.column.name,
+                    ttl.interval.value,
+                    self.interval_unit(&ttl.interval.unit),
+                )
+            }),
+            clause("SETTINGS", "settings"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
     fn create_table(&mut self, stmt: &CreateTableStatement) -> Result<String, Error> {
-        let mut sql = format!(
-            "CREATE TABLE{} {} ({})",
+        Ok(format!(
+            "CREATE TABLE{} {} ({}){}",
             if stmt.if_not_exists {
                 " IF NOT EXISTS"
             } else {
@@ -294,38 +327,8 @@ impl Transpiler {
                 .map(|col| self.column_definition(col))
                 .collect::<Vec<_>>()
                 .join(", "),
-        );
-
-        if let Some(engine) = stmt.options.get("engine") {
-            sql.push_str(&format!(" ENGINE = {engine}"));
-        }
-
-        if let Some(order_by) = stmt.options.get("order_by") {
-            sql.push_str(&format!(" ORDER BY {order_by}"));
-        }
-
-        if let Some(partition_by) = stmt.options.get("partition_by") {
-            sql.push_str(&format!(" PARTITION BY {partition_by}"));
-        }
-
-        if let Some(primary_key) = stmt.options.get("primary_key") {
-            sql.push_str(&format!(" PRIMARY KEY {primary_key}"));
-        }
-
-        if let Some(settings) = stmt.options.get("settings") {
-            sql.push_str(&format!(" SETTINGS {settings}"));
-        }
-
-        if let Some(ttl) = &stmt.ttl {
-            sql.push_str(&format!(
-                " TTL {} + INTERVAL {} {}",
-                ttl.column.name,
-                ttl.interval.value,
-                self.interval_unit(&ttl.interval.unit)
-            ));
-        }
-
-        Ok(sql)
+            self.storage_definition(&stmt.options, stmt.ttl.as_ref()),
+        ))
     }
 
     fn interval_unit(&self, unit: &IntervalUnit) -> &'static str {
@@ -400,7 +403,7 @@ impl Transpiler {
         stmt: &CreateMaterializedViewStatement,
     ) -> Result<String, Error> {
         let mut sql = format!(
-            "CREATE MATERIALIZED VIEW{}{} {}",
+            "CREATE{} MATERIALIZED VIEW{} {}",
             if stmt.or_replace { " OR REPLACE" } else { "" },
             if stmt.if_not_exists {
                 " IF NOT EXISTS"
@@ -412,8 +415,8 @@ impl Transpiler {
 
         if let Some(to_table) = &stmt.to_table {
             sql.push_str(&format!(" TO {to_table}"));
-        } else if let Some(engine) = stmt.options.get("engine") {
-            sql.push_str(&format!(" ENGINE = {engine}"));
+        } else {
+            sql.push_str(&self.storage_definition(&stmt.options, None));
         }
 
         if stmt
@@ -1140,6 +1143,25 @@ mod tests {
     }
 
     #[test]
+    fn test_create_table_with_full_storage_definition() {
+        let (sql, params) = transpile(Statement::create_table(
+            CreateTableStatement::new("events")
+                .columns([col("event_time", ColumnType::datetime64(3))])
+                .option("engine", "MergeTree")
+                .option("order_by", "event_time")
+                .option("partition_by", "toYYYYMM(event_time)")
+                .option("primary_key", "event_time")
+                .option("settings", "index_granularity = 8192")
+                .ttl(TtlClause::delete("event_time", Interval::days(90))),
+        ));
+        assert_eq!(
+            sql,
+            "CREATE TABLE events (event_time DateTime64(3)) ENGINE = MergeTree ORDER BY event_time PARTITION BY toYYYYMM(event_time) PRIMARY KEY event_time TTL event_time + INTERVAL 90 DAY SETTINGS index_granularity = 8192"
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
     fn test_alter_table_add_drop_columns() {
         let (sql, params) = transpile(Statement::alter_table(
             AlterTableStatement::new("events")
@@ -1202,6 +1224,83 @@ mod tests {
         assert_eq!(
             sql,
             "CREATE MATERIALIZED VIEW high_severity_mv TO high_severity_local POPULATE AS SELECT * FROM events WHERE severity >= 3",
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_create_materialized_view_with_inner_engine() {
+        let (sql, params) = transpile(Statement::create_materialized_view(
+            CreateMaterializedViewStatement::new(
+                "crawl_log_latency_mv",
+                SelectStatement::new("crawl_log"),
+            )
+            .if_not_exists()
+            .option("engine", "AggregatingMergeTree")
+            .option("order_by", "(tenant_id, bucket)")
+            .option("partition_by", "toYYYYMM(bucket)")
+            .option("primary_key", "tenant_id")
+            .option("settings", "index_granularity = 1024"),
+        ));
+        assert_eq!(
+            sql,
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS crawl_log_latency_mv ENGINE = AggregatingMergeTree ORDER BY (tenant_id, bucket) PARTITION BY toYYYYMM(bucket) PRIMARY KEY tenant_id SETTINGS index_granularity = 1024 AS SELECT * FROM crawl_log",
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_create_materialized_view_with_inner_engine_populate() {
+        let (sql, params) = transpile(Statement::create_materialized_view(
+            CreateMaterializedViewStatement::new(
+                "crawl_log_latency_mv",
+                SelectStatement::new("crawl_log"),
+            )
+            .option("engine", "AggregatingMergeTree")
+            .option("order_by", "bucket")
+            .option("populate", "true"),
+        ));
+        assert_eq!(
+            sql,
+            "CREATE MATERIALIZED VIEW crawl_log_latency_mv ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS SELECT * FROM crawl_log",
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_create_materialized_view_to_table_omits_storage_definition() {
+        let (sql, params) = transpile(Statement::create_materialized_view(
+            CreateMaterializedViewStatement::new(
+                "crawl_log_latency_mv",
+                SelectStatement::new("crawl_log"),
+            )
+            .to_table("crawl_log_latency")
+            .option("engine", "AggregatingMergeTree")
+            .option("order_by", "bucket")
+            .option("partition_by", "toYYYYMM(bucket)")
+            .option("primary_key", "bucket")
+            .option("settings", "index_granularity = 1024"),
+        ));
+        assert_eq!(
+            sql,
+            "CREATE MATERIALIZED VIEW crawl_log_latency_mv TO crawl_log_latency AS SELECT * FROM crawl_log",
+        );
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_create_materialized_view_or_replace() {
+        let (sql, params) = transpile(Statement::create_materialized_view(
+            CreateMaterializedViewStatement::new(
+                "high_severity_mv",
+                SelectStatement::new("events"),
+            )
+            .or_replace()
+            .to_table("high_severity_local"),
+        ));
+        assert_eq!(
+            sql,
+            "CREATE OR REPLACE MATERIALIZED VIEW high_severity_mv TO high_severity_local AS SELECT * FROM events",
         );
         assert!(params.is_empty());
     }

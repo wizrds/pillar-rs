@@ -166,22 +166,22 @@ fn aggregate_projection(op: &AggregateOp, source: &str) -> TokenStream {
         },
         AggregateOp::Sum => quote! {
             ::pillar::ast::Projection::Aggregate(
-                ::pillar::ast::AggregateFunction::Sum(#source.to_string())
+                ::pillar::ast::AggregateFunction::sum(#source)
             )
         },
         AggregateOp::Avg => quote! {
             ::pillar::ast::Projection::Aggregate(
-                ::pillar::ast::AggregateFunction::Avg(#source.to_string())
+                ::pillar::ast::AggregateFunction::avg(#source)
             )
         },
         AggregateOp::Min => quote! {
             ::pillar::ast::Projection::Aggregate(
-                ::pillar::ast::AggregateFunction::Min(#source.to_string())
+                ::pillar::ast::AggregateFunction::min(#source)
             )
         },
         AggregateOp::Max => quote! {
             ::pillar::ast::Projection::Aggregate(
-                ::pillar::ast::AggregateFunction::Max(#source.to_string())
+                ::pillar::ast::AggregateFunction::max(#source)
             )
         },
     }

@@ -1,5 +1,80 @@
 version: '3'
 
+vars:
+  EXCLUDED_FEATURES:
+    - duckdb-bundled
+  FEATURES:
+    sh: |
+      set -- {{.CLI_ARGS}}
+
+      selected_packages=""
+      excluded_packages=""
+      whole_workspace="false"
+
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --)
+            break
+            ;;
+          -p|--package)
+            shift
+            selected_packages="$selected_packages $1"
+            ;;
+          --package=*)
+            selected_packages="$selected_packages ${1#--package=}"
+            ;;
+          -p?*)
+            selected_packages="$selected_packages ${1#-p}"
+            ;;
+          --workspace|--all)
+            whole_workspace="true"
+            ;;
+          --exclude)
+            shift
+            excluded_packages="$excluded_packages $1"
+            ;;
+          --exclude=*)
+            excluded_packages="$excluded_packages ${1#--exclude=}"
+            ;;
+        esac
+        shift
+      done
+
+      metadata=$(cargo metadata --no-deps --format-version 1) || exit "$?"
+
+      printf '%s\n' "$metadata" |
+        jq -r \
+          --arg selected "$selected_packages" \
+          --arg excluded "$excluded_packages" \
+          --arg workspace "$whole_workspace" \
+          --argjson excluded_features '{{toJson .EXCLUDED_FEATURES}}' '
+            ($selected | split(" ") | map(select(length > 0))) as $selected
+            | ($excluded | split(" ") | map(select(length > 0))) as $excluded
+            | .workspace_default_members as $defaults
+            | .workspace_members as $members
+            | [
+                .packages[]
+                | . as $package
+                | select($members | index($package.id))
+                | select(
+                    if ($selected | length) > 0 then
+                      $selected | index($package.name)
+                    elif $workspace == "true" then
+                      true
+                    else
+                      $defaults | index($package.id)
+                    end
+                  )
+                | select(($excluded | index($package.name)) == null)
+                | .features | keys[]
+                | . as $feature
+                | select(($excluded_features | index($feature)) == null)
+                | "\($package.name)/\($feature)"
+              ]
+            | sort
+            | join(",")
+          '
+
 tasks:
   update:
     cmds: 
@@ -20,18 +95,27 @@ tasks:
   lint:
     desc: Lint the code
     cmds:
-      - >
-        cargo clippy --all-targets --all-features
+      - >-
+        cargo clippy --all-targets
+        {{if .FEATURES}}--features "{{.FEATURES}}"{{end}}
+        {{.CLI_ARGS}}
+        -- -D warnings
 
   lint:fix:
     desc: Lint the code
     cmds:
-      - >
-        cargo clippy --fix --all-targets --all-features --allow-dirty --allow-staged
+      - >-
+        cargo clippy --fix --all-targets --allow-dirty --allow-staged
+        {{if .FEATURES}}--features "{{.FEATURES}}"{{end}}
+        {{.CLI_ARGS}}
+        -- -D warnings
 
   test:
     cmds:
-      - cargo test --all-features {{.CLI_ARGS}}
+      - >-
+        cargo test
+        {{if .FEATURES}}--features "{{.FEATURES}}"{{end}}
+        {{.CLI_ARGS}}
 
   build:
     desc: Build the application
