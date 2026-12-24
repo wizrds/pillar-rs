@@ -1,6 +1,12 @@
 # Changelog
 
 ---
+## [0.3.9](https://github.com/wizrds/pillar-rs/-/compare/0.3.8...0.3.9) - 2026-12-24
+
+### Bug Fixes
+
+- **(clickhouse)** Fix AST issues in clickhouse dialect and bump dependencies - ([68d3c8a](https://github.com/wizrds/pillar-rs/-/commit/68d3c8ac6211eedd2d8e8d5f2fb2b82a6cab8cdd)) - Timothy Pogue
+---
 ## [0.3.8](https://github.com/wizrds/pillar-rs/-/compare/0.3.7...0.3.8) - 2026-11-23
 
 ### Bug Fixes
